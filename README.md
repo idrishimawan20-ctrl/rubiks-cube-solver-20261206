@@ -22,23 +22,30 @@ deterministic: the same input always produces byte-identical output.
   slice) by iterative deepening over the phase-1 depth; for each phase-1
   path that reaches G1, phase 2 solves inside G1, again by increasing
   depth. Solutions are verified against the cube before they are returned.
-- **Strong heuristics.** Phase 1 uses the max of two *combined* pruning
-  tables — (slice, twist) and (slice, flip) — built by BFS at startup.
-  Phase 2 uses the max of two combined tables — (corner permutation,
-  E-slice permutation) and (U/D-edge permutation, E-slice permutation).
-  Combined tables are far tighter than the max of the separate tables, and
-  are what make the search fast enough to find short solutions.
+- **Strong heuristics.** Phase 1 uses the max of three *combined* pruning
+  tables — (slice, twist), (slice, flip) and (twist, flip) — built by BFS at
+  startup. Phase 2 uses the max of two combined tables — (corner
+  permutation, E-slice permutation) and (U/D-edge permutation, E-slice
+  permutation). Combined tables are far tighter than the max of the separate
+  tables, and are what make the search fast enough to find short solutions.
+- **Three axes (v2).** The two-phase optimum depends on which axis is
+  vertical, so the solver also tries the R/L axis and the F/B axis as
+  vertical (whole-cube rotations, implemented from coordinate geometry) and
+  keeps the shortest solution. This is what lifts the score over v1.
 - **Deterministic budget.** The search counts nodes, never the clock, so
-  two runs on one set are byte-identical. 20,000,000 nodes per cube.
+  two runs on one set are byte-identical. 12,000,000 nodes per cube for the
+  plain search, plus 6,000,000 per extra axis when the plain result is
+  worse than 18 moves.
 
 ## Results (kit practice set, 10 instances)
 
-- Score **667,388** (kit scorer), all 10 instances answered and passing —
-  above the house baseline (two-phase 1.0.0), which scores 585,405.
-- Average solution length **19.7 moves** (18–21), par 14–16.
+- Score **697,332** (kit scorer), all 10 instances answered and passing —
+  above the house baseline (two-phase 1.0.0), which scores 585,405, and
+  above the v1 entry's 667,388.
+- Average solution length **19.0 moves** (18–20), par 14–16.
 - 100 random competition-style scrambles: **100/100 solved**, average
-  19.22 moves, max 21.
-- Whole practice set runs in ~9 s on this machine, well inside the 60 s
+  18.50 moves, max 20.
+- Whole practice set runs in ~14 s on this machine, well inside the 60 s
   wall; each `solution.txt` is ~50 bytes (limit 1,024).
 
 ## Run it

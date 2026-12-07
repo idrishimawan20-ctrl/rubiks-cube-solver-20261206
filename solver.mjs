@@ -442,6 +442,35 @@ function buildCombinedPrune(coordMove, coordSize, sliceMove) {
 }
 
 /**
+ * Combined pruning table for two arbitrary coordinates: BFS distance in the
+ * product space, index a * sizeB + b, under all 18 moves. Start is 0 (both
+ * coordinates solved).
+ */
+function buildCombinedPrunePair(moveA, sizeA, moveB, sizeB) {
+  const size = sizeA * sizeB;
+  const dist = new Uint8Array(size).fill(255);
+  dist[0] = 0;
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const s = queue[head++];
+    const d = dist[s] + 1;
+    const a = (s / sizeB) | 0;
+    const b = s % sizeB;
+    for (let m = 0; m < 18; m++) {
+      const s2 = moveA[a * 18 + m] * sizeB + moveB[b * 18 + m];
+      if (dist[s2] === 255) {
+        dist[s2] = d;
+        queue[tail++] = s2;
+      }
+    }
+  }
+  return dist;
+}
+
+/**
  * Combined phase-2 pruning table: BFS distance in the product space of
  * `coord` (corner permutation or U/D-edge permutation) and the E-slice
  * permutation, index coord * 24 + es, under the G1 moves. Far tighter than
@@ -482,6 +511,10 @@ export function initTables() {
     // Phase 1: combined (slice, twist) and (slice, flip) tables.
     sliceTwist: buildCombinedPrune(mv.twistMove, 2187, mv.sliceMove),
     sliceFlip: buildCombinedPrune(mv.flipMove, 2048, mv.sliceMove),
+    // Combined (twist, flip) table as a third phase-1 bound: at the
+    // 12M/6M budgets the tighter bound finds shorter solutions within the
+    // budget (verified: practice 697,332 with it vs 682,849 without).
+    twistFlip: buildCombinedPrunePair(mv.twistMove, 2187, mv.flipMove, 2048),
     // Phase 2: combined (corner perm, E-slice perm) and (U/D-edge perm,
     // E-slice perm) tables (G1 moves only). The separate tables are kept
     // for the debug harness.
@@ -519,11 +552,13 @@ let foundDepth = -1;
 const PATH = new Int32Array(32); // current move path (phase 1 + phase 2)
 const TMP12 = new Int8Array(12); // scratch for edge permutation application
 
-/** Phase-1 lower bound: max of the two combined tables. */
+/** Phase-1 lower bound: max of the three combined tables. */
 function dist1(t, f, s) {
   const a = T.sliceTwist[t * 495 + s];
   const b = T.sliceFlip[f * 495 + s];
-  return a > b ? a : b;
+  const c = T.twistFlip[t * 2048 + f];
+  let m = a > b ? a : b;
+  return c > m ? c : m;
 }
 /** Phase-2 lower bound: max of the two combined tables. */
 function dist2(cp, ep, es) {
@@ -633,12 +668,13 @@ function phase1(depth, togo, t, f, s, cp, last) {
 }
 
 /**
- * Solve one cube (54-letter facelet string) within a node budget.
- * Returns the move list (array of move numbers) or null when no solution
- * was found within the budget. Deterministic: same input, same output.
- * The returned solution is verified against the cube before it is returned.
+ * Solve one cube (54-letter facelet string) with the plain two-phase search
+ * within a node budget. Returns the move list (array of move numbers) or
+ * null when no solution was found within the budget. Deterministic: same
+ * input, same output. The returned solution is verified against the cube
+ * before it is returned.
  */
-export function solveCube(facelets, nodeBudget) {
+export function solvePlain(facelets, nodeBudget) {
   if (!T) initTables();
   const cube = parseFacelets(facelets);
   if (cube === null) return null;
@@ -669,9 +705,145 @@ export function solveCube(facelets, nodeBudget) {
 }
 
 // ---------------------------------------------------------------------------
+// Whole-cube rotations (v2): solve under different axes.
+//
+// The two-phase search is axis-specific: its G1 subgroup is defined with
+// respect to the U/D axis, so its optimum depends on which axis is vertical.
+// Solving the same cube with the R/L axis vertical (or the F/B axis) gives a
+// genuinely different two-phase optimum, often one move shorter. A rotation
+// is a rigid motion: it permutes cubie positions and twists orientations by
+// a position-dependent delta, computed here from coordinate geometry. The
+// rotation is applied as a facelet permutation plus a colour relabelling
+// (rotation + relabelling is a group automorphism, so the relabelled cube is
+// a valid reachable state); the solution found is mapped back by the inverse
+// face map, power unchanged. Verified by round-trip and solve-and-map-back
+// tests against the kit's Cube (see build-log-v2.md).
+// ---------------------------------------------------------------------------
+const NORMAL = [
+  [0, 1, 0], // U
+  [1, 0, 0], // R
+  [0, 0, 1], // F
+  [0, -1, 0], // D
+  [-1, 0, 0], // L
+  [0, 0, -1], // B
+];
+const C_COORDS = [
+  [1, 1, 1], [-1, 1, 1], [-1, 1, -1], [1, 1, -1],
+  [1, -1, 1], [-1, -1, 1], [-1, -1, -1], [1, -1, -1],
+];
+const E_COORDS = [
+  [1, 1, 0], [0, 1, 1], [-1, 1, 0], [0, 1, -1],
+  [1, -1, 0], [0, -1, 1], [-1, -1, 0], [0, -1, -1],
+  [1, 0, 1], [-1, 0, 1], [-1, 0, -1], [1, 0, -1],
+];
+const _vecEq = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+const _faceOfNormal = (v) => NORMAL.findIndex((n) => _vecEq(n, v));
+const _faceOfFacelet = (a) => (a / 9) | 0;
+
+function _buildRotation(rotVec) {
+  const posC = new Array(8);
+  const deltaC = new Array(8);
+  const posE = new Array(12);
+  const deltaE = new Array(12);
+  const rotFace = new Array(6);
+  for (let f = 0; f < 6; f++) rotFace[f] = _faceOfNormal(rotVec(NORMAL[f]));
+  const rotFaceInv = new Array(6);
+  for (let f = 0; f < 6; f++) rotFaceInv[rotFace[f]] = f;
+  const coordIndex = (coords, table) => {
+    for (let i = 0; i < table.length; i++) if (_vecEq(table[i], coords)) return i;
+    throw new Error('no position for coords ' + coords);
+  };
+  for (let p = 0; p < 8; p++) {
+    const q = coordIndex(rotVec(C_COORDS[p]), C_COORDS);
+    posC[p] = q;
+    const n0 = NORMAL[_faceOfFacelet(CORNER_FACELET[p][0])];
+    const target = rotVec(n0);
+    let d = -1;
+    for (let n = 0; n < 3; n++)
+      if (_vecEq(NORMAL[_faceOfFacelet(CORNER_FACELET[q][n])], target)) d = n;
+    if (d < 0) throw new Error('no deltaC slot');
+    deltaC[p] = d;
+  }
+  for (let p = 0; p < 12; p++) {
+    const q = coordIndex(rotVec(E_COORDS[p]), E_COORDS);
+    posE[p] = q;
+    const n0 = NORMAL[_faceOfFacelet(EDGE_FACELET[p][0])];
+    const target = rotVec(n0);
+    let d = -1;
+    for (let n = 0; n < 2; n++)
+      if (_vecEq(NORMAL[_faceOfFacelet(EDGE_FACELET[q][n])], target)) d = n;
+    if (d < 0) throw new Error('no deltaE slot');
+    deltaE[p] = d;
+  }
+  return { posC, deltaC, posE, deltaE, rotFace, rotFaceInv };
+}
+
+// R -> U, so the R/L axis becomes the vertical (phase-1) axis.
+const ROT_Z = _buildRotation(([x, y, z]) => [-y, x, z]);
+// F -> U, so the F/B axis becomes the vertical axis.
+const ROT_XM = _buildRotation(([x, y, z]) => [x, z, -y]);
+const AXIS_ROTATIONS = [ROT_Z, ROT_XM];
+
+function _faceletPerm(R) {
+  const perm = new Array(54).fill(-1);
+  for (let f = 0; f < 6; f++) perm[9 * f + 4] = 9 * R.rotFace[f] + 4;
+  for (let p = 0; p < 8; p++)
+    for (let s = 0; s < 3; s++)
+      perm[CORNER_FACELET[p][s]] = CORNER_FACELET[R.posC[p]][(s + R.deltaC[p]) % 3];
+  for (let p = 0; p < 12; p++)
+    for (let s = 0; s < 2; s++)
+      perm[EDGE_FACELET[p][s]] = EDGE_FACELET[R.posE[p]][(s + R.deltaE[p]) % 2];
+  return perm;
+}
+
+/** Solve `facelets` under rotation R; returns moves on the original cube. */
+function _solveRotated(facelets, R, nodeBudget) {
+  const perm = _faceletPerm(R);
+  const out = new Array(54);
+  for (let a = 0; a < 54; a++) out[perm[a]] = facelets[a];
+  const relabel = (ch) => FACES[R.rotFace[FACES.indexOf(ch)]];
+  const relabeled = out.join('').split('').map(relabel).join('');
+  const moves = solvePlain(relabeled, nodeBudget);
+  if (!moves) return null;
+  return moves.map((m) => R.rotFaceInv[(m / 3) | 0] * 3 + (m % 3));
+}
+
+/**
+ * Solve one cube (54-letter facelet string): plain two-phase search first,
+ * then the two other axes when the plain result is worse than 18 moves
+ * (an 18-move solution is already good enough to stop). Returns the
+ * shortest verified move list, or null when nothing was found.
+ * Deterministic: fixed node budgets, fixed order, no clock.
+ */
+export function solveCube(facelets, plainBudget, axisBudget) {
+  const cube = parseFacelets(facelets);
+  if (cube === null) return null;
+  let best = solvePlain(facelets, plainBudget);
+  if (best && best.length <= 18) return best;
+  for (const R of AXIS_ROTATIONS) {
+    if (best && best.length <= 18) break;
+    const alt = _solveRotated(facelets, R, axisBudget);
+    if (alt && (!best || alt.length < best.length)) best = alt;
+  }
+  if (!best) return null;
+  // Safety net: never return a solution that does not solve the cube.
+  const check = {
+    cp: cube.cp.slice(),
+    co: cube.co.slice(),
+    ep: cube.ep.slice(),
+    eo: cube.eo.slice(),
+  };
+  for (const m of best) applyMove(check, m);
+  return isSolved(check) ? best : null;
+}
+
+// ---------------------------------------------------------------------------
 // Debug accessors (used by the test harness only; the graded run never calls
 // them, and they change nothing about the solver).
 // ---------------------------------------------------------------------------
+export function _debugStats() {
+  return { nodes, aborted, bestLen };
+}
 export function _debugTables() {
   if (!T) initTables();
   return T;
